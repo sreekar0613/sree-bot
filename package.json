@@ -5,9 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "bun run src/index.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "smoke": "bun run scripts/smoke.ts"
   },
   "dependencies": {
+    "@google/genai": "^3.7.0",
     "spectrum-ts": "^12.16.1"
   },
   "devDependencies": {
