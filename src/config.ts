@@ -31,4 +31,6 @@ export const config = {
   geminiModel: optional("GEMINI_MODEL", "gemini-3.5-flash"),
   maxConcurrent: integer("MAX_CONCURRENT", 2, 1, 50),
   geminiRpm: integer("GEMINI_RPM", 10, 1, 10_000),
+  maxHistoryMessages: integer("MAX_HISTORY_MESSAGES", 20, 0, 1_000),
+  maxHistoryChars: integer("MAX_HISTORY_CHARS", 8_000, 0, 1_000_000),
 } as const;

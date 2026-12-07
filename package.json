@@ -7,7 +7,8 @@
     "dev": "bun run src/index.ts",
     "typecheck": "tsc --noEmit",
     "smoke": "bun run scripts/smoke.ts",
-    "queue-test": "bun run scripts/queue-test.ts"
+    "queue-test": "bun run scripts/queue-test.ts",
+    "memory-test": "bun run scripts/memory-test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

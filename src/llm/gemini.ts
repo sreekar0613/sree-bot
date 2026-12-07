@@ -1,6 +1,13 @@
 // The ONLY file that imports @google/genai. Swap providers by replacing this module.
-import { ApiError, GoogleGenAI, ThinkingLevel, type ThinkingConfig } from "@google/genai";
+import {
+  ApiError,
+  GoogleGenAI,
+  ThinkingLevel,
+  type Content,
+  type ThinkingConfig,
+} from "@google/genai";
 import { config } from "../config";
+import type { ChatTurn, ReplyResult } from "../types";
 
 const TIMEOUT_MS = 30_000; // per attempt
 const FALLBACK_REPLY = "Hmm, I can't really answer that one. Try asking another way?";
@@ -39,14 +46,22 @@ function serverRetryDelayMs(err: ApiError): number | undefined {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-async function callOnce(userText: string, systemPrompt: string): Promise<string> {
+// Gemini wants Content[]: one { role, parts: [{ text }] } per turn, oldest first.
+function toContents(history: ChatTurn[], userText: string): Content[] {
+  return [
+    ...history.map((turn) => ({ role: turn.role, parts: [{ text: turn.text }] })),
+    { role: "user", parts: [{ text: userText }] },
+  ];
+}
+
+async function callOnce(contents: Content[], systemPrompt: string): Promise<ReplyResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
   try {
     const response = await ai.models.generateContent({
       model: config.geminiModel,
-      contents: userText,
+      contents,
       config: {
         systemInstruction: systemPrompt,
         temperature: 0.8,
@@ -63,9 +78,9 @@ async function callOnce(userText: string, systemPrompt: string): Promise<string>
       console.warn(
         `[gemini] empty reply (blockReason=${blockReason ?? "none"}, finishReason=${finishReason ?? "none"})`,
       );
-      return FALLBACK_REPLY;
+      return { text: FALLBACK_REPLY, ok: false };
     }
-    return text;
+    return { text, ok: true };
   } catch (err) {
     if (controller.signal.aborted) {
       throw new Error(`Gemini request timed out after ${TIMEOUT_MS}ms`);
@@ -76,10 +91,19 @@ async function callOnce(userText: string, systemPrompt: string): Promise<string>
   }
 }
 
-export async function generateReply(userText: string, systemPrompt: string): Promise<string> {
+/**
+ * Replies to `userText` given the earlier turns. ok=false means the model returned
+ * nothing usable (empty or blocked) and `text` is a fallback; real errors throw.
+ */
+export async function generateReply(
+  history: ChatTurn[],
+  userText: string,
+  systemPrompt: string,
+): Promise<ReplyResult> {
+  const contents = toContents(history, userText);
   for (let attempt = 0; ; attempt++) {
     try {
-      return await callOnce(userText, systemPrompt);
+      return await callOnce(contents, systemPrompt);
     } catch (err) {
       const backoff = BACKOFF_MS[attempt];
       if (!isRateLimited(err) || backoff === undefined) throw err;
