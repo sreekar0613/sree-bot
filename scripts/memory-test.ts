@@ -1,13 +1,14 @@
 // Real Gemini, 3 API calls. Checks that memory is per chat and lands on disk.
 import { Database } from "bun:sqlite";
 import { handleMessage } from "../src/agent";
-import { clearHistory, DB_PATH } from "../src/memory";
+import { DB_PATH } from "../src/db";
+import { clearHistory } from "../src/memory";
 
 clearHistory("mem-a");
 clearHistory("mem-b");
 
 async function say(chatId: string, text: string): Promise<string> {
-  const reply = await handleMessage(text, chatId);
+  const reply = (await handleMessage(text, chatId)) ?? "(no reply)";
   console.log(`${chatId} > ${text}\n${chatId} < ${reply}\n`);
   return reply;
 }

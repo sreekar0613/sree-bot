@@ -1,6 +1,7 @@
 // Request scheduling: per-chat FIFO, a global concurrency cap, a requests-per-minute
 // limiter and a per-chat backlog cap. No dependency on config, so tests can build
 // a queue with their own limits.
+import { errorFields, log } from "./log";
 
 export const BACKLOG_MESSAGE = "Slow down, I'm still catching up 😅";
 
@@ -88,7 +89,7 @@ export function createQueue(options: QueueOptions): Queue {
     try {
       await task();
     } catch (err) {
-      console.error(`[${new Date().toISOString()}] [queue] task for chat ${chatId} threw:`, err);
+      log.error("queue_task_failed", { chat: chatId, ...errorFields(err) });
     } finally {
       inFlight--;
       chat.running = false;
@@ -115,11 +116,10 @@ export function createQueue(options: QueueOptions): Queue {
         chat.backlogNotified = true;
         Promise.resolve()
           .then(() => notify(BACKLOG_MESSAGE))
-          .catch((err) =>
-            console.error(`[${new Date().toISOString()}] [queue] backlog notice failed:`, err),
-          );
+          .catch((err) => log.error("backlog_notice_failed", { chat: chatId, ...errorFields(err) }));
       }
-      return; // dropped
+      log.info("message_dropped", { chat: chatId, reason: "backlog", pending });
+      return;
     }
 
     chat.waiting.push(task);

@@ -1,19 +1,8 @@
 // Per-chat conversation memory in SQLite (bun:sqlite). Synchronous API.
-import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-import { fileURLToPath } from "node:url";
 import { config } from "./config";
+import { db } from "./db";
 import type { ChatTurn, Role } from "./types";
 
-// <project root>/data/sree-bot.db, whatever the working directory is.
-export const DB_PATH = fileURLToPath(new URL("../data/sree-bot.db", import.meta.url));
-
-mkdirSync(dirname(DB_PATH), { recursive: true });
-const db = new Database(DB_PATH, { create: true });
-
-db.run("PRAGMA journal_mode = WAL");
-db.run("PRAGMA busy_timeout = 5000");
 db.run(`
   CREATE TABLE IF NOT EXISTS messages (
     id         INTEGER PRIMARY KEY,

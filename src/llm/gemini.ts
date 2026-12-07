@@ -7,9 +7,10 @@ import {
   type ThinkingConfig,
 } from "@google/genai";
 import { config } from "../config";
+import { log } from "../log";
 import type { ChatTurn, ReplyResult } from "../types";
+import { AttemptBlockedError, DailyQuotaError, LlmError } from "./errors";
 
-const TIMEOUT_MS = 30_000; // per attempt
 const FALLBACK_REPLY = "Hmm, I can't really answer that one. Try asking another way?";
 
 // 429 retry policy. The SDK only retries internally when httpOptions.retryOptions
@@ -31,17 +32,31 @@ function lowestThinking(model: string): ThinkingConfig {
 }
 const THINKING = lowestThinking(config.geminiModel);
 
-function isRateLimited(err: unknown): err is ApiError {
-  return (
-    err instanceof ApiError && (err.status === 429 || err.message.includes("RESOURCE_EXHAUSTED"))
-  );
+interface GoogleErrorBody {
+  error?: {
+    status?: string;
+    message?: string;
+    details?: Array<{ "@type"?: string; retryDelay?: string }>;
+  };
 }
 
-// ApiError.message is the JSON error body; on 429 it usually carries
-// google.rpc.RetryInfo with retryDelay like "17s" or "1.5s".
-function serverRetryDelayMs(err: ApiError): number | undefined {
-  const match = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/.exec(err.message);
-  return match?.[1] ? Math.ceil(Number(match[1]) * 1000) : undefined;
+// ApiError.message is the raw JSON error body. Keep only what is safe and useful:
+// HTTP status, status string, the human message, and RetryInfo.retryDelay ("17s").
+function toLlmError(err: ApiError): LlmError {
+  let body: GoogleErrorBody | undefined;
+  try {
+    body = JSON.parse(err.message) as GoogleErrorBody;
+  } catch {
+    // not JSON: fall back to the raw message
+  }
+  const retryInfo = body?.error?.details?.find((d) => d["@type"]?.endsWith("google.rpc.RetryInfo"));
+  const seconds = retryInfo?.retryDelay ? Number.parseFloat(retryInfo.retryDelay) : NaN;
+  return new LlmError({
+    message: body?.error?.message ?? err.message,
+    httpStatus: err.status,
+    errorStatus: body?.error?.status,
+    retryDelayMs: Number.isFinite(seconds) ? Math.ceil(seconds * 1000) : undefined,
+  });
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -56,7 +71,7 @@ function toContents(history: ChatTurn[], userText: string): Content[] {
 
 async function callOnce(contents: Content[], systemPrompt: string): Promise<ReplyResult> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), config.geminiTimeoutMs);
 
   try {
     const response = await ai.models.generateContent({
@@ -73,49 +88,68 @@ async function callOnce(contents: Content[], systemPrompt: string): Promise<Repl
 
     const text = response.text?.trim();
     if (!text) {
-      const blockReason = response.promptFeedback?.blockReason;
-      const finishReason = response.candidates?.[0]?.finishReason;
-      console.warn(
-        `[gemini] empty reply (blockReason=${blockReason ?? "none"}, finishReason=${finishReason ?? "none"})`,
-      );
+      log.warn("gemini_empty_reply", {
+        block_reason: response.promptFeedback?.blockReason ?? "none",
+        finish_reason: response.candidates?.[0]?.finishReason ?? "none",
+      });
       return { text: FALLBACK_REPLY, ok: false };
     }
     return { text, ok: true };
   } catch (err) {
     if (controller.signal.aborted) {
-      throw new Error(`Gemini request timed out after ${TIMEOUT_MS}ms`);
+      throw new LlmError({
+        message: `Gemini request timed out after ${config.geminiTimeoutMs}ms`,
+        errorStatus: "TIMEOUT",
+      });
     }
+    if (err instanceof ApiError) throw toLlmError(err);
     throw err;
   } finally {
     clearTimeout(timer);
   }
 }
 
+export interface GenerateOptions {
+  /** Called before EVERY API attempt, retries included. Return false to block it. */
+  beforeAttempt?: () => boolean;
+}
+
 /**
  * Replies to `userText` given the earlier turns. ok=false means the model returned
- * nothing usable (empty or blocked) and `text` is a fallback; real errors throw.
+ * nothing usable (empty or blocked) and `text` is a fallback. Failures throw
+ * LlmError (DailyQuotaError when the daily quota is used up); a refused attempt
+ * throws AttemptBlockedError.
  */
 export async function generateReply(
   history: ChatTurn[],
   userText: string,
   systemPrompt: string,
+  options: GenerateOptions = {},
 ): Promise<ReplyResult> {
   const contents = toContents(history, userText);
   for (let attempt = 0; ; attempt++) {
+    if (options.beforeAttempt && !options.beforeAttempt()) throw new AttemptBlockedError();
     try {
       return await callOnce(contents, systemPrompt);
     } catch (err) {
       const backoff = BACKOFF_MS[attempt];
-      if (!isRateLimited(err) || backoff === undefined) throw err;
+      if (!(err instanceof LlmError) || !err.rateLimited) throw err;
+      // A very long server delay means the daily quota is gone: retrying is pointless.
+      if (err.retryDelayMs !== undefined && err.retryDelayMs > MAX_SERVER_DELAY_MS) {
+        throw new DailyQuotaError(err);
+      }
+      if (backoff === undefined) throw err;
 
-      const serverDelay = serverRetryDelayMs(err);
-      if (serverDelay !== undefined && serverDelay > MAX_SERVER_DELAY_MS) throw err;
-
-      const delay = Math.max(backoff + Math.random() * MAX_JITTER_MS, serverDelay ?? 0);
-      console.warn(
-        `[gemini] rate limited (429), retry ${attempt + 1}/${BACKOFF_MS.length} in ${(delay / 1000).toFixed(1)}s`,
+      const delayMs = Math.round(
+        Math.max(backoff + Math.random() * MAX_JITTER_MS, err.retryDelayMs ?? 0),
       );
-      await sleep(delay);
+      log.warn("gemini_retry", {
+        retry: `${attempt + 1}/${BACKOFF_MS.length}`,
+        delay_ms: delayMs,
+        http_status: err.httpStatus,
+        err_status: err.errorStatus,
+      });
+      await sleep(delayMs);
     }
   }
 }
